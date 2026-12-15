@@ -1,0 +1,428 @@
+---
+"Liad Mussaffi"
+title: "Is vision zero making Montgomery County safer for people walking and biking?"
+
+---
+#Running the tests for the most recent hw "Trials, Errors and Lessons" starts on line 100
+
+#Tests I can use
+
+**Correlation**  I’ll look at road-level total crashes vs. serious crashes with a labeled scatterplot. If I join the drivers table, I can also compare speed limit with serious-crash share, since speed might be what really explains the state road pattern.
+
+**Trend analysis** There's almost no before period to measure since the data starts in 2015 and Vision Zero was adopted in 2016. Instead, I can calculate rates using county population figures. I can then use those rather than raw figures.
+
+**Z-scores** I will flag unusual months and roads with z-scores above 2, and count crashes by day of week. I’ll check that the data is roughly normal first, because road counts will probably be skewed.
+
+**Proportion tests (added after feedback)** My outcome is a share (the share of people hit who were seriously hurt), so I compare shares with `prop.test()`: state roads vs. county roads using `route_type`, and darkness vs. daylight using `light`.
+
+
+# The idea
+
+**Question:** Are crashes involving pedestrians and cyclists in Montgomery County getting more frequent or more severe, even with vision zero, and where are they happening?
+
+**Hypothesis:** Despite the county's Vision Zero pledge (adopted in 2016, with a goal of zero traffic deaths and serious injuries by the end of 2030), crashes that seriously injure or kill pedestrians and cyclists have not significantly declined since 2015. Those crashes are concentrated on a small number of state-controlled roads (like Georgia Ave, New Hampshire Ave, Veirs Mill Rd and University Blvd), which the county doesn't control.
+
+**Possible bump/twist:** Since Jan. 1, 2024, Maryland's crash reporting system has coded electric and non-electric scooter riders and electric cyclists as their own non-motorist types. I am curious to if those crashes involve e-scooters and e-bikes and whether they look different from other crashes.
+
+**Why it's newsworthy:** Montgomery County has spent years and a lot of money on vision zero, but it's still unclear whether it's actually making streets safer for people walking and biking. The county says serious and fatal crashes are down compared to its 2012-2016 baseline, while news coverage (The Banner, WJLA) says traffic deaths have barely changed since 2018.
+
+# The data
+
+My main sources are three linked datasets from dataMontgomery
+
+Crash reporting, non-motorists: "https://data.montgomerycountymd.gov/Public-Safety/Crash-Reporting-Non-Motorists-Data/n7fk-dce5/about_data" 
+Crash reporting: "https://data.montgomerycountymd.gov/Public-Safety/Crash-Reporting-Incidents-Data/bhju-22kf/about_data"
+Crash reporting, drivers: "https://data.montgomerycountymd.gov/Public-Safety/Crash-Reporting-Drivers-Data/mmzv-x632/about_data"
+
+Documentation and related sources:
+
+- Data.gov catalog entry for the non-motorist data: "https://catalog.data.gov/dataset/crash-reporting-non-motorists-data"
+- Data.gov catalog entry for the drivers data: https://catalog.data.gov/dataset/crash-reporting-drivers-data
+- Montgomery County vision zero page and annual reports "https://montgomerycountymd.gov/visionzero"
+- Vision zero monthly crash data update, March 2026 (explains that scooters became their own category in 2024): "https://assets.montgomerycountymd.gov/files/2026-04/Vision_Zero_Crash_Data.pdf"
+
+
+# Load libraries
+
+
+I use the tidyverse for most of the work, janitor to clean up column names, and lubridate for dates.
+```{r setup}
+library(tidyverse)
+library(janitor)
+library(lubridate)
+```
+
+# Loading the data from the web
+
+I load the data straight from the county's portal instead of saving a copy, so the notebook always uses the latest weekly update. `clean_names()` turns column names like "Report Number" into `report_number`.
+```{r load-data}
+nonmotorists_url <- "https://data.montgomerycountymd.gov/api/views/n7fk-dce5/rows.csv?accessType=DOWNLOAD"
+incidents_url    <- "https://data.montgomerycountymd.gov/api/views/bhju-22kf/rows.csv?accessType=DOWNLOAD"
+
+nonmotorists <- read_csv(nonmotorists_url, guess_max = 10000) |> clean_names()
+incidents    <- read_csv(incidents_url, guess_max = 10000) |> clean_names()
+```
+
+
+# First look at the non-motorist data
+
+```{r glimpse-nonmotorists}
+glimpse(nonmotorists)
+```
+
+The columns I need most are `report_number`, `crash_date_time`, `injury_severity`, `route_type` (who controls the road), `road_name` and `light`.
+ 
+
+```{r dims}
+nrow(nonmotorists)
+n_distinct(nonmotorists$report_number)
+```
+
+There are more rows than report numbers because one crash can involve more than one person. So my counts are people hit, not crashes, which fits Vision Zero's goal about people killed or seriously injured.
+
+# Fix the dates and figure out the time period
+
+The date/time column comes in as text. I parse it with lubridate. I list a couple of formats because the downloaded CSV uses a format like "11/04/2026 03:38:00 PM" while the API version uses ISO dates.
+
+```{r dates}
+nonmotorists <- nonmotorists |>
+  mutate(
+    crash_datetime = parse_date_time(crash_date_time, orders = c("mdy IMS p", "mdy HMS", "ymd HMS", "ymd_HMS")),
+    crash_date = as_date(crash_datetime),
+    year = year(crash_date),
+    month = floor_date(crash_date, "month")
+  )
+
+# Did any dates fail to parse?
+nonmotorists |> filter(is.na(crash_datetime)) |> nrow()
+
+# What time period does the data cover?
+range(nonmotorists$crash_date, na.rm = TRUE)
+```
+
+```{r rows-by-year}
+nonmotorists |>
+  count(year) |>
+  arrange(year)
+```
+Each full year has roughly 500 to 700 people hit. The current year isn't finished, so I leave it out of the tests.
+
+# Trying the tests
+This chunk makes sure the date columns exist, shows how the injury categories are spelled, drops the partial current year and makes a TRUE/FALSE `serious` column for people killed or seriously injured (like in the PollingSimulation). The categories appear in both all-caps and regular capitalization because the state changed its reporting system in 2024, so I includedd both spellings.
+
+```{r}
+nonmotorists <- nonmotorists |>
+  mutate(
+    crash_datetime = parse_date_time(crash_date_time, orders = c("mdy IMS p", "mdy HMS", "ymd HMS")),
+    crash_date = as_date(crash_datetime),
+    year = year(crash_date),
+    month = floor_date(crash_date, "month")
+  )
+
+nonmotorists |> count(injury_severity)
+
+nonmotorists <- nonmotorists |>
+  filter(year <= 2025) |>
+  mutate(serious = injury_severity %in% c("FATAL INJURY", "SUSPECTED SERIOUS INJURY",
+                                          "Fatal Injury", "Suspected Serious Injury"))
+
+nonmotorists |> count(serious)
+```
+ 
+From 2015 through 2025, 7,050 people were hit and 943 (13.4%) were killed or seriously injured. That 13.4% is my countywide baseline.
+
+# Test 1: correlation (used HW12 and HW15 as main reference) 
+
+First I count people hit and seriously hurt on each named road. I drop the 1,671 people with no road name (likely parking lots and private property).
+
+```{r}
+roads <- nonmotorists |>
+  filter(!is.na(road_name)) |>
+  group_by(road_name) |>
+  summarize(
+    total = n(),
+    serious = sum(serious)
+  ) |>
+  arrange(desc(total))
+
+roads
+
+```
+
+Georgia Ave has the most people hit (323) and the most seriously hurt (61). Now I check how closely the two numbers move together.
+
+```{r}
+roads |> summarize(correlation = cor(total, serious, method="pearson"))
+```
+
+The correlation is .94, a very strong relationship. The scatterplot shows the roads with at least 50 people hit.
+
+```{r}
+big_roads <- roads |> filter(total >= 50)
+
+big_roads |>
+  ggplot() +
+  geom_point(aes(x = total, y = serious)) +
+  geom_text(aes(x = total, y = serious, label = road_name), size = 3) +
+  geom_smooth(aes(x = total, y = serious), method = "lm") +
+  labs(title = "Roads with the most pedestrian and cyclist crashes",
+       x = "People hit, 2015-2025",
+       y = "Serious or fatal injuries")
+```
+## Thoughts after Test 1:
+I removed crashes with N/A (1,671) because it was skewing the correlation. Without it, the correlation is .94. Georgia Ave, New Hampshire Ave, Veirs Mill Rd and University Blvd, all state roads named in my hypothesis, have the most serious injuries. They also have a higher share of serious injuries (19%–28%) than the countywide average of 13%.
+
+After feedback: the strong correlation would hold even if every road were equally dangerous, because a road where more people are hit will naturally have more people seriously hurt. So the correlation can't show that some roads are more dangerous. To test that, I need to compare the  seriously hurt by, since my hypothesis is about who controls the road. Road names also aren't fully standardized, and picking roads by name could mean I only look at the roads that get the most attention.
+
+# Test 1b: Serious share on state roads vs. county roads (prop.test)
+ 
+First I look at the values in `route_type`.
+
+```{r}
+nonmotorists |> count(route_type, sort = TRUE)
+```
+
+State roads include "(State)" in the name, like "Maryland (State)". County roads are "County" or "County Route". Everything else is left out. Because categories in this data come in different capitalizations, I lowercase `route_type` before matching. Then I calculate the people hit, seriously hurt and share for each road type.
+
+```{r}
+road_type <- nonmotorists |>
+  mutate(road = case_when(
+    str_detect(str_to_lower(route_type), "\\(state\\)") ~ "State",
+    str_to_lower(route_type) %in% c("county", "county route") ~ "County")) |>
+  filter(!is.na(road)) |>
+  group_by(road) |>
+  summarize(people = n(), serious = sum(serious), share = serious / people)
+
+road_type
+```
+
+On state roads, 396 of 2106 people hit were seriously injured. On county roads, 343 of 2519 were.
+
+
+To test whether that difference could be due to chance, I use `prop.test()`, which compares two shares.
+ 
+- **Null hypothesis:** The share seriously hurt is the same on state and county roads.
+- **Alternative hypothesis:** The share is greater on state roads, so I use `alternative = "greater"`.
+```{r}
+state <- road_type |> filter(road == "State")
+county <- road_type |> filter(road == "County")
+
+prop.test(x = c(state$serious, county$serious),
+          n = c(state$people, county$people),
+          alternative = "greater")
+```
+The p-value is 0.000001, far below 0.05, so I reject the null hypothesis. On state roads, 18.8% of people hit were seriously hurt or killed, compared with 13.6% on county roads, about 1.4 times as likely.
+
+This chart shows the two shares side by side.
+
+```{r}
+road_type |>
+  ggplot() +
+  geom_bar(aes(x = road, y = share), stat = "identity") +
+  labs(title = "Share of people hit who were killed or seriously injured",
+       x = "Road type",
+       y = "Share killed or seriously injured")
+```
+
+ Specific state roads are examples of this difference: New Hampshire Ave (28% of people hit were seriously hurt) and University Blvd W (25%), compared with the countywide 13%.
+
+
+# Test 2: Trend analysis with rates (used CrimeRates and HW11 as main reference)
+
+The data starts in 2015 and Vision Zero began in 2016, so there's almost no before period. Instead I look at the trend over 11 years, using rates per 100,000 residents because the county's population grew. First, yearly counts.
+```{r}
+yearly <- nonmotorists |>
+  group_by(year) |>
+  summarize(
+    total = n(),
+    serious = sum(serious)
+  )
+
+yearly
+```
+
+There are 11 rows, 2015 to 2025. Next I add Census Bureau population estimates for each year (via FRED: https://fred.stlouisfed.org/data/MDMONT0POP) and calculate the rate per 100,000 residents.
+
+```{r}
+yearly <- yearly |>
+  mutate(
+    population = c(1033370, 1039327, 1047239, 1048794, 1051129, 1060926,
+                   1055869, 1058546, 1064369, 1073045, 1074582),
+    serious_rate = (serious / population) * 100000
+  )
+
+yearly
+```
+
+The rate ranges from about 6 to 10 per 100,000. The chart shows the trend, with red lines at the 2018 and 2022 Vision Zero plans.
+
+```{r}
+yearly |>
+  ggplot() +
+  geom_line(aes(x = year, y = serious_rate)) +
+  geom_point(aes(x = year, y = serious_rate)) +
+  geom_vline(xintercept = 2018, linetype = "dashed", color = "red") +
+  geom_vline(xintercept = 2022, linetype = "dashed", color = "red") +
+  labs(title = "Serious pedestrian and cyclist injuries per 100,000 residents",
+       x = "Year",
+       y = "Rate per 100,000")
+```
+## Thoughts after Test 2:
+The serious injury rate has not declined under Vision Zero. It averaged 8.2 per 100,000 residents in 2015–2017 and 8.7 in 2022–2025. The highest was 2022, the first year of the Vision Zero 2030 plan. The only drop came in 2020–2021, during COVID, and didn't last. This supports my hypothesis. One limit: a rate per resident doesn't account for how many people walk or bike.
+
+# Test 3: Z-score (used CarTheftZScores and HW7 as main reference)
+ 
+I count serious injuries per month and check the shape with a histogram before using z-scores.
+
+
+```{r}
+monthly <- nonmotorists |>
+  group_by(month) |>
+  summarize(serious = sum(serious))
+
+monthly |>
+  ggplot() +
+  geom_histogram(aes(x = serious), binwidth = 1) +
+  labs(title = "Serious injuries per month",
+       x = "Serious injuries",
+       y = "Number of months")
+```
+The distribution is mostly normal, centered around 7 a month, with one clear outlier at 20. Now I flag months more than 2 standard deviations from the average.
+```{r}
+monthly <- monthly |>
+  mutate(
+    mean_serious = mean(serious),
+    sd_serious = sd(serious),
+    z_score = (serious - mean_serious) / sd_serious
+  )
+
+monthly |>
+  filter(abs(z_score) > 2) |>
+  arrange(desc(abs(z_score)))
+```
+
+Five months were unusual: three high (October 2024, September 2017, November 2022) and two low (May 2020 and February 2021, both during COVID). Because I count people, one crash with several victims could inflate a month, so I check October 2024.
+
+```{r}
+nonmotorists |>
+  filter(month == as.Date("2024-10-01"), serious == TRUE) |>
+  count(report_number) |>
+  arrange(desc(n))
+```
+
+
+I also flag roads with unusually many serious injuries. Road names aren't fully standardized, so this is a rough look; the road-type test above is the stronger comparison.
+
+```{r}
+roads <- roads |>
+  mutate(
+    mean_serious = mean(serious),
+    sd_serious = sd(serious),
+    z_score = (serious - mean_serious) / sd_serious
+  )
+
+roads |>
+  filter(z_score > 2) |>
+  arrange(desc(z_score))
+```
+
+The roads flagged are mostly the big state roads from my hypothesis, led by Georgia Ave. Next, a first look at raw counts by day of the week.
+
+```{r}
+nonmotorists |>
+  mutate(day_of_week = wday(crash_date, label = TRUE)) |>
+  count(day_of_week)
+```
+
+After feedback: raw totals compare five weekdays to two weekend days. So I count how many of each day there were from 2015 to 2025 and calculate serious injuries per day, which is the outcome in my hypothesis.
+
+```{r}
+all_days <- tibble(d = seq(as.Date("2015-01-01"), as.Date("2025-12-31"), by = "day")) |>
+  count(day_of_week = wday(d, label = TRUE), name = "days")
+
+nonmotorists |>
+  mutate(day_of_week = wday(crash_date, label = TRUE)) |>
+  group_by(day_of_week) |>
+  summarize(people = n(), serious = sum(serious), share = serious / people) |>
+  left_join(all_days, by = "day_of_week") |>
+  mutate(serious_per_day = serious / days)
+```
+
+Thursday had the most serious injuries per day, and Sunday had the fewest. But Sunday had the highest share of people seriously hurt. Fewer people are hit on weekends, but when they are, the injuries tend to be more serious.
+
+## Thoughts after Test 3:
+Monthly serious injuries are normally distributed, with about 7 a month. Oct 2024 is an outlier of 20 and z-score of 4.28. Two of the three highest months fell in October and November, probably because it gets dark earlier. The two lowest months were during COVID. Crashes happen far more often on weekdays than on weekends, which can mean commuting traffic plays a role.
+
+After feedback: the distribution is mostly normal rather than fully normal, with a slight right tail and one real outlier in October 2024. The per-day table above is a fairer comparison of weekdays and weekends than the raw totals.
+
+# Test 4: Are serious injuries more likely in the dark? (prop.test)
+
+Two of the three worst months were in the fall, when it gets dark earlier. The `light` column lets me test that. First I look at its values.
+
+```{r}
+nonmotorists |> count(light, sort = TRUE)
+```
+
+There are several dark categories plus daylight. I group all the dark ones together and compare them with daylight, leaving out dawn, dusk and unknown.
+
+```{r}
+light_compare <- nonmotorists |>
+  mutate(light_type = case_when(
+    str_detect(str_to_lower(light), "^dark") ~ "Dark",
+    str_to_lower(light) == "daylight" ~ "Daylight")) |>
+  filter(!is.na(light_type)) |>
+  group_by(light_type) |>
+  summarize(people = n(), serious = sum(serious), share = serious / people)
+
+light_compare
+```
+In the dark, 399 of 2,123 people hit were seriously hurt or killed, compared with 484 of 4,558 in daylight. That makes a person hit in the dark about 1.8 times as likely to be seriously hurt.
+
+- **Null hypothesis:** The share seriously hurt is the same in the dark and in daylight.
+- **Alternative hypothesis:** The share is greater in the dark.
+
+```{r}
+dark <- light_compare |> filter(light_type == "Dark")
+day <- light_compare |> filter(light_type == "Daylight")
+
+prop.test(x = c(dark$serious, day$serious),
+          n = c(dark$people, day$people),
+          alternative = "greater")
+```
+
+The p-value is less than 2.2e-16, essentially zero, so I reject the null hypothesis. A person hit in the dark was about 1.8 times as likely to be seriously hurt as someone hit in daylight (18.8% vs. 10.6%).
+
+##Conclusion from testing:
+Even with Vision Zero, people walking and biking in Montgomery County are still getting hurt or killed at about the same rate as before, and its mainly clustered in big roads like Georgia Ave, New Hampshire Ave, Veirs Mill Rd and University Blvd.
+
+##Story pitch
+
+**Working headline:** Ten years into Vision Zero, Montgomery County's streets are no safer for people on foot and on bikes
+ 
+**Pitch:** Montgomery County promised in 2016 to end traffic deaths and serious injuries by 2030. But county crash data shows people walking and biking are being killed or seriously injured at the same rate as when the program began, or slightly higher. The danger is greatest on state-controlled roads, which the county doesn't control. With four years left until the deadline, the county is no closer to zero.
+ 
+## Main findings
+ 
+1. No decline. From 2015 through 2025, 943 pedestrians, cyclists and other non-motorists were killed or seriously injured. The rate averaged about 8.2 per 100,000 residents in 2015-2017 and 8.7 in 2022-2025. The worst year was 2022, the first year of the Vision Zero 2030 plan.
+2. State roads are more dangerous.
+On New Hampshire Ave, 28% of people hit were seriously hurt, about twice the countywide 13%.
+3. October 2024 was the worst month in the data,with 20 people killed or seriously injured, almost three times the monthly average.
+4. 18.8% of people hit in the dark were seriously hurt or killed vs. 10.6% in daylight, about 1.8 times as likely (p < 0.001).
+
+ 
+## Potential problems
+ 
+- The data only covers crashes reported by county, city and park police. Crashes handled by Maryland State Police may be missing, which could undercount state roads.
+- 1,671 people (about 24%) have no road name, and some have no route type, so they're left out of the road comparisons.
+- I counted people, not crashes, so one crash with several victims counts several times.
+
+ 
+## Reporting plan
+ 
+1. Interview the county's Vision Zero coordinator and Department of Transportation about why the rate hasn't fallen and why their numbers show a decline.
+2. Ask the Maryland State Highway Administration what it has done on Georgia Ave, New Hampshire Ave, Veirs Mill Rd and University Blvd.
+3. Request Maryland State Police crash data and traffic volume counts for state roads in the county.
+4. Compare my numbers with the county's Vision Zero annual reports and the 2030 Action Plan targets.
+5. Look into what happened in October 2024 through news coverage and police reports.
+6. Talk to victims' families and pedestrian and cycling advocates.
+7. Visit the most dangerous stretches at night to see the lighting, crosswalks and speeds.
